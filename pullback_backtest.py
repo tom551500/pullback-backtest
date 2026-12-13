@@ -65,7 +65,7 @@ def add_indicators(df, market):
     return d
 
 
-def find_signals(d, p, use):
+def find_signals(d, p, use, log=None):
     """第 t 根收盤後判斷，只用 t 以前的資料"""
     o, h, l, c, v = (d[k].to_numpy(float) for k in ["open", "high", "low", "close", "volume"])
     ma = d["ma20"].to_numpy(float)
@@ -78,12 +78,23 @@ def find_signals(d, p, use):
         start = t - p["peak_window"]
         peak = start + int(np.argmax(h[start:t]))
         days = t - peak                       # 前高距今天數
+        date = d["date"].iat[t].date()
+        near = (l[t - 5:t + 1] <= ma[t - 5:t + 1] * (1 + p["touch"])).any()
+
+        def block(why):
+            if log is not None and near:       # 只記錄近期有碰月線的轉強日
+                log[t] = {"日期": date, "結果": "未進場", "原因": why}
+
         if not (p["pb_min"] <= days <= p["pb_max"]):
+            block(f"前高距今 {days} 天（限 {p['pb_min']}~{p['pb_max']}）")
             continue
         pb = slice(peak + 1, t + 1)
         if not (l[pb] <= ma[pb] * (1 + p["touch"])).any():
+            block("回檔沒碰到月線")
             continue
-        if (c[pb] < ma[pb] * (1 - p["deep"])).any():
+        worst = (c[pb] / ma[pb] - 1).min()
+        if worst < -p["deep"]:
+            block(f"收盤跌破月線 {-worst:.1%}（上限 {p['deep']:.0%}）")
             continue
         nth = 1 + sum(1 for x in base_hist if t - x <= 60)
         base_hist.append(t)
@@ -96,13 +107,16 @@ def find_signals(d, p, use):
             "nth": nth <= 2,
             "market": mkt[t],
         }
-        if all(ok[k] for k in use if k in ok):
+        fail = [FILTERS[k] for k in use if k in ok and not ok[k]]
+        if fail:
+            block("濾網未過：" + "、".join(fail))
+        else:
             out.append({"i": t, "stop": l[pb].min(), "target": h[peak], "nth": nth})
     return out
 
 
 # ---------- 交易模擬 ----------
-def simulate(d, signals, p, use, mode):
+def simulate(d, signals, p, use, mode, log=None):
     """
     隔日開盤進場；收盤跌破停損 -> 隔日開盤出。
     mode A：到前高賣一半、停損移到成本，剩下跌破 MA10 出。
@@ -117,16 +131,32 @@ def simulate(d, signals, p, use, mode):
 
     for s in signals:
         e = s["i"] + 1
-        if e >= n or e <= busy_until:
+
+        def note(result, why=""):
+            if log is not None:
+                log[s["i"]] = {"日期": pd.Timestamp(dates[s["i"]]).date(), "結果": result, "原因": why}
+
+        if e >= n:
+            note("未進場", "還沒有隔日資料")
+            continue
+        if e <= busy_until:
+            note("未進場", "前一筆還在持有")
             continue
         entry, stop0, target = o[e], s["stop"], s["target"]
         if entry >= c[e - 1] * 1.095:          # 開盤近漲停，視為買不到
+            note("未進場", "隔日開盤近漲停")
             continue
         risk = entry - stop0
-        if risk <= 0 or risk / entry > p["max_stop"]:
+        if risk <= 0:
+            note("未進場", "隔日開盤已低於停損價")
+            continue
+        if risk / entry > p["max_stop"]:
+            note("未進場", f"停損距離 {risk / entry:.1%}（上限 {p['max_stop']:.0%}）")
             continue
         if "rr" in use and (target - entry) / risk < p["rr"]:
+            note("未進場", f"前高空間只有停損的 {(target - entry) / risk:.1f} 倍")
             continue
+        note("進場")
 
         stop, half_px, exit_px, exit_i, reason = stop0, None, None, None, None
         for i in range(e, n):
@@ -274,6 +304,15 @@ def main():
         t = run(data, p, u, mode)
         table[name] = stats(t[t["訊號日"] < split] if not t.empty else t)
     st.dataframe(pd.DataFrame(table).T, width="stretch")
+
+    st.subheader("訊號檢查：為什麼這天沒進場")
+    st.caption("列出「站回月線 + 紅K + 過昨高」且近 6 天碰過月線的日子。沒列出的日子，代表當天不符合這幾項。")
+    checks = []
+    for sid, d in data.items():
+        log = {}
+        simulate(d, find_signals(d, p, use, log), p, use, mode, log)
+        checks += [{"股票": sid, **log[i]} for i in sorted(log, reverse=True)]
+    st.dataframe(pd.DataFrame(checks), width="stretch", hide_index=True)
 
     if not trades.empty:
         st.subheader("累積 R（已平倉）")
